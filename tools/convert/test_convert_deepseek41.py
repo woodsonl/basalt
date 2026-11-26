@@ -266,6 +266,80 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
 
+    def write_split(self, offsets=(0, 2, 0, 3)):
+        """A split model (--engram): shard 1 with the hash constants as integer tensors and the gate as q and k, and
+        the Engram GGUF with a table a layer (6 and 8 rows). Returns (shard, Engram GGUF)."""
+        rng = np.random.default_rng(9)
+        g = GGUFWriter()
+        P = "deepseek41."
+        g.add("general.architecture", "deepseek41")
+        g.add(P + "block_count", N_LAYERS, "u32")
+        g.add(P + "engram.layer_ids", [0, 1], "array:u32")
+        g.add(P + "engram_max_ngram_size", 2, "u32")
+        g.add(P + "engram_n_heads", 2, "u32")
+        g.add(P + "engram_head_dim", 256, "u32")
+        g.add(P + "engram_pad_token_id", 2, "u32")
+        g.add("tokenizer.ggml.tokens", TOKENS)
+        self.raw, e = {}, GGUFWriter()
+        e.add("general.architecture", "deepseek41-engram")
+
+        def raw(name, shape, ty, n_bytes, w=g):
+            self.raw[name] = rng.bytes(n_bytes)
+            w.add_raw(name, shape, ty, self.raw[name])
+
+        g.add_raw("engram_token_map.weight", [4], "I32", np.array([0, 1, 2, 3], "<i4").tobytes())
+        g.add_raw("engram_primes.weight", [2, 2], "I64", np.array([2, 4, 3, 5], "<i8").tobytes())
+        g.add_raw("engram_offsets.weight", [2, 2], "I64", np.array(offsets, "<i8").tobytes())
+        g.add_raw("engram_multipliers.weight", [2, 2], "I64", np.array([7, 11, 13, 17], "<i8").tobytes())
+        raw("token_embd.weight", [256, 3], "Q6_K", 3 * 210)
+        for l, rows in enumerate((6, 8)):
+            raw(f"blk.{l}.engram_embd.weight", [256, rows], "IQ4_NL", rows * 144, e)
+            for x in ("q", "k"):   # BF16 of values whose product is exact in F32
+                self.raw[f"blk.{l}.engram_{x}.weight"] = v = rng.integers(-8, 9, 32).astype("<f4")
+                g.add_raw(f"blk.{l}.engram_{x}.weight", [8, 4], "BF16", (v.view("<u4") >> 16).astype("<u2").tobytes())
+            raw(f"blk.{l}.engram_wkv.weight", [256, 2], "Q6_K", 2 * 210)
+            g.add_f32(f"blk.{l}.ffn_gate_inp.weight", rng.standard_normal((8, N_EXPERT)))
+            for role, ty in (("gate", GU[l]), ("up", GU[l]), ("down", DOWN[l])):
+                raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, BLOCK[ty] * 2 * N_EXPERT)
+        return g.write(self.t / "split-00001-of-00001.gguf"), e.write(self.t / "split-engram.gguf")
+
+    def test_a_split_model_becomes_the_layout_the_engine_reads(self):
+        shard, engram = self.write_split()
+        convert.convert(self.args(gguf=[str(shard)], engram=str(engram)))
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        raw, T, gg = self.raw, meta["tensors"], m.read("gguf")
+        self.assertEqual(m.read("engram"), raw["blk.0.engram_embd.weight"] + raw["blk.1.engram_embd.weight"])
+        self.assertEqual((T["per_layer_token_embd.weight"]["section"], T["per_layer_token_embd.weight"]["shape"]), ("engram", [256, 14]))
+        e = meta["engram"]
+        self.assertEqual((e["rows"], e["type"], e["row_bytes"], e["bytes"]), (14, "IQ4_NL", 144, 14 * 144))
+        self.assertEqual((e["ple.layers"], e["ple.ngram_size"], e["ple.heads_per_ngram"], e["engram.pad_token_id"]), ([0, 1], 2, 2, 2))
+        self.assertEqual(e["ple.head_vocab_sizes"], [2, 4, 3, 5])
+        self.assertEqual(e["ple.head_offsets"], [0, 2, 6, 9])          # layer 1's count from its first row, 6
+        self.assertEqual(e["ple.layer_multipliers"], [7, 11, 13, 17])
+        self.assertEqual(meta["gguf_kv"]["deepseek41.engram.token_map"], [0, 1, 2, 3])
+        for l in range(N_LAYERS):
+            t = T[f"blk.{l}.engram_gate.weight"]
+            self.assertEqual((t["type"], t["shape"]), ("F32", [8, 4]))
+            self.assertEqual(gg[t["offset"]:t["offset"] + t["bytes"]],
+                             (raw[f"blk.{l}.engram_q.weight"] * raw[f"blk.{l}.engram_k.weight"]).tobytes())
+            t = T[f"blk.{l}.engram_kv.weight"]
+            self.assertEqual(gg[t["offset"]:t["offset"] + t["bytes"]], raw[f"blk.{l}.engram_wkv.weight"])
+        self.assertIn(b"blk.1.engram_gate.weight", m.read("dense.index"))
+        self.assertEqual([n for n in T if n.startswith("engram_") or n.endswith(("engram_q.weight", "engram_k.weight", "engram_wkv.weight"))], [])
+        self.assertEqual(meta["sources"][-1]["path"], "split-engram.gguf")
+
+    def test_a_split_models_bad_inputs_are_refused(self):
+        shard, engram = self.write_split(offsets=(0, 2, 0, 4))      # layer 1's second head would end at row 9 of 8
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(shard)], engram=str(engram)))
+        self.assertIn("not inside its layer's table", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:                    # the published layout takes no --engram
+            convert.convert(self.args(engram=str(engram)))
+        self.assertIn("not a split model", str(cm.exception))
+        with self.assertRaises(SystemExit):                          # and a split model does not convert without it
+            convert.convert(self.args(gguf=[str(shard)]))
+
     def test_missing_engram_is_refused(self):
         g = GGUFWriter()
         g.add("general.architecture", "deepseek41")

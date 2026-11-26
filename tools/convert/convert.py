@@ -30,6 +30,11 @@ Inputs
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
+  --engram FILE      deepseek41 only: the Engram GGUF of a split model (ISTA-DASLab's layout: a blk.N.engram_embd.weight a
+                     layer in FILE, the hash constants as integer tensors of shard 1, the gate as engram_q and engram_k).
+                     The pack is the one layout the engine reads: the tables byte for byte as one per_layer_token_embd.weight,
+                     the constants as the ple.* and engram.token_map keys with the head offsets counted in that table,
+                     engram_gate the F32 product q x k, engram_wkv as engram_kv. --verify does not read such a pack
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
@@ -234,7 +239,7 @@ def source_tensors(model: S.SourceModel, own_sections=()):
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
     order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    tensors.sort(key=lambda x: (order.get(x[1], len(order)), x[2]))      # sequential reads per shard (--engram's gate file last)
     return kv, tensors
 
 
@@ -369,6 +374,13 @@ def convert(a) -> None:
         if not arch.dspark_ok:
             die(f"{arch.name} packs take no --dspark drafter")
         check_dspark(dspark)
+    engram = Path(a.engram) if getattr(a, "engram", None) else None
+    if engram is not None:
+        if arch.name != "deepseek41":
+            die(f"{arch.name} packs take no --engram file")
+        if not engram.is_file():
+            die(f"missing input: {engram}")
+        engram_tmp = tempfile.TemporaryDirectory()    # holds the gate tensors' GGUF until the process ends
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -397,8 +409,11 @@ def convert(a) -> None:
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
-        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
+        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
+                              frozenset(A.deepseek41.SPLIT_HASH) if engram else frozenset())
+        split_kv = A.deepseek41.split_engram(model, engram, engram_tmp.name) if engram else {}
         kv, tensors = source_tensors(model, arch.own_sections)
+        kv.update(split_kv)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -524,7 +539,8 @@ def convert(a) -> None:
             if dspark is not None:
                 job.file("dspark/gguf", dspark)
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])
+                                                 + ([engram] if engram else [])]
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -843,6 +859,7 @@ def main():
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
+    ap.add_argument("--engram", metavar="FILE", help="deepseek41: the Engram GGUF of a split model (its tables in a file of their own)")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
@@ -877,6 +894,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.engram and (a.checkpoint or a.requant_dense_q6k or a.nvfp4 or a.verify or a.into or a.sections_from):
+        ap.error("--engram goes with --gguf")
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")

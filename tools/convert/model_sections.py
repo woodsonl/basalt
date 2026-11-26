@@ -85,8 +85,9 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset()):
-        """`described`: tensors whose shard may stop after its header; their names land in `short`."""
+    def __init__(self, paths, described=frozenset(), skip=frozenset()):
+        """`described`: tensors whose shard may stop after its header; their names land in `short`.
+        `skip`: tensors left out (the caller reads them from `files` itself)."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
@@ -96,6 +97,8 @@ class SourceModel:
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
+                if t.name in skip:
+                    continue
                 n = t.expected_bytes()
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
