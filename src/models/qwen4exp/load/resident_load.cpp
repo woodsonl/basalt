@@ -68,7 +68,8 @@ int resident_load(Context& context) {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
-            const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
+            const uint64_t avail =
+                basalt::platform::host_available_memory(hm) ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
             const uint64_t cache_keep =
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
             resident_headroom += cache_keep;

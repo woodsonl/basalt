@@ -171,11 +171,12 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 
 namespace {
 
-bool available_memory_bytes(uint64_t& bytes) {
+// the RAM a copy may take: what page-locked memory may take when it is `pinned`
+bool available_memory_bytes(uint64_t& bytes, bool pinned) {
     basalt::platform::HostMemory m;
     if (!basalt::platform::host_available_memory(m)) return false;
-    bytes = m.available;
-    return bytes > 0;
+    bytes = pinned ? m.pinnable : m.available;
+    return m.available > 0;
 }
 
 }  // namespace
@@ -547,7 +548,7 @@ bool FileExpertSource::plan_cache_complement(
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
         uint64_t physical = 0;
-        if (!available_memory_bytes(physical)) {
+        if (!available_memory_bytes(physical, pin)) {
             err = "FileExpertSource: cannot determine available RAM for --resident-budget-gib";
             return false;
         }
@@ -594,7 +595,7 @@ bool FileExpertSource::plan_cache_complement(
                              "not hold; the prompt path's lend region takes the rest of it",
                      (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
         lend_cap = lend_room;
-    } else if (budget_bytes > 0) {
+    } else if (budget_bytes > 0 || what_fits) {   // (a room of 0 keeps none)
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
         uint64_t at = 0;
         int64_t held = 0;
@@ -637,7 +638,7 @@ bool FileExpertSource::plan_cache_complement(
         // the file cache) could fail a budget the first one had clamped.  (A budget that leaves experts to the files turns
         // `lend` off.)
         uint64_t physical = budget_physical;
-        if (physical == 0 && !available_memory_bytes(physical)) {
+        if (physical == 0 && !available_memory_bytes(physical, pin)) {
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
@@ -930,7 +931,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
     }
     if (total == 0) return true;
     // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
-    const uint64_t budget = basalt::platform::ram_budget();
+    const uint64_t budget = basalt::platform::ram_budget(nullptr, complement_pinned_ || top_pinned_);
     if (total > budget || homes_reserve_ > budget - total) {
         const uint64_t room = budget > homes_reserve_ ? budget - homes_reserve_ : 0;
         err = "the experts the cache gives back need " + std::to_string((total + (1u << 20) - 1) >> 20) +
@@ -1080,7 +1081,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     count = 0;
     if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
-    const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
+    const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
     if (avail == 0) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
@@ -1645,10 +1646,10 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         // the arena is locked resident: it must leave the reserve free, or the machine swaps
         bool known = false;
         const uint64_t budget = platform::ram_budget(&known);
-        if ((known && need > budget) || hm.available < need) {
+        if ((known && need > budget) || hm.pinnable < need) {
             std::snprintf(buf, sizeof buf,
                           "the experts need %.1f GiB of RAM, %.1f GiB is available; use --resident-experts or "
-                          "--mmap-experts", (double) need / gib, (double) hm.available / gib);
+                          "--mmap-experts", (double) need / gib, (double) hm.pinnable / gib);
             err = buf;
             return false;
         }

@@ -31,7 +31,7 @@ int weights(Context& context) {
             basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB is available; use "
                                  "--resident-experts or --mmap-experts",
                          (double) expert_total_bytes / 1073741824.0,
-                         (double) basalt::platform::available_memory() / 1073741824.0);
+                         (double) basalt::platform::pinnable_memory() / 1073741824.0);
             return 1;
         }
     }
