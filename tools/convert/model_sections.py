@@ -725,7 +725,7 @@ class PleFp8:
         if isinstance(paths, (str, pathlib.Path)):
             paths = [paths]
         self.paths, self.chunk_rows, self.quant = [pathlib.Path(p) for p in paths], chunk_rows, quant
-        stem, scale, found = None, None, {}
+        stem, scale, found, prefixes = None, None, {}, set()
         for path in self.paths:
             head, base = read_safetensors_header(path)
             scales = [k for k in head if k.endswith("ngram_embedding.weight_scale")]
@@ -739,23 +739,31 @@ class PleFp8:
                     f.seek(base + sc["data_offsets"][0])
                     u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
                 scale = float(u.view(np.float32)[0])
-                stem = k[:-len("weight_scale")]
+                stem = scale_stem = k[:-len("weight_scale")]
             if stem is None:      # a file with shards but the scale in another file: its own prefix
                 heads = [k for k in head if "ngram_embedding.shard_" in k]
                 stem = heads[0][:heads[0].index("shard_")] if heads else None
             for k, t in head.items():
                 if stem is None or not k.startswith(stem + "shard_") or not k.endswith(".weight"):
                     continue
-                i = int(k[len(stem) + len("shard_"):-len(".weight")])
+                idx = k[len(stem) + len("shard_"):-len(".weight")]
+                if not idx.isdecimal():
+                    raise ConvertError(f"{path}: {k} has no shard number")
+                i = int(idx)
                 if i in found:
                     raise ConvertError(f"{path}: PLE shard {i} is in two files")
-                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != dim:
+                a, b = t["data_offsets"]
+                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != dim \
+                        or b - a != t["shape"][0] * dim:
                     raise ConvertError(f"{path}: shard {i} is not FP8 rows of {dim}")
-                found[i] = (path, base + t["data_offsets"][0], t["shape"][0])
+                found[i] = (path, base + a, t["shape"][0])
+                prefixes.add(stem)
         if scale is None:
             raise ConvertError("no ngram_embedding.weight_scale in " + ", ".join(str(p) for p in self.paths))
         if not found:
             raise ConvertError("no PLE shards in " + ", ".join(str(p) for p in self.paths))
+        if prefixes != {scale_stem}:      # shards read before the scale's file took their own prefix
+            raise ConvertError(f"PLE shards under {sorted(prefixes)} are not all the scale's {scale_stem}shard_K")
         missing = sorted(set(range(max(found) + 1)) - set(found))
         if missing:
             raise ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")

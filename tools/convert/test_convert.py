@@ -682,9 +682,9 @@ class PleFp8Test(unittest.TestCase):
 
         def write(path, entries):
             head, data, at = {}, b"", 0
-            for k, arr, dt in entries:
+            for k, arr, dt, *shape in entries:      # a fourth item overrides the shape the header claims
                 raw = arr.tobytes()
-                head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1],
+                head[k] = {"dtype": dt, "shape": shape[0] if shape else list(arr.shape) if arr.ndim > 1 else [1],
                            "data_offsets": [at, at + len(raw)]}
                 data += raw
                 at += len(raw)
@@ -722,6 +722,17 @@ class PleFp8Test(unittest.TestCase):
             split = S.PleFp8([str(a), str(b)], chunk_rows=4)
             self.assertEqual(split.rows, 8)
             self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
+            # shards of another tensor, read before the scale's file, are refused, not merged into the table
+            write(a, [("mtp.ngram_embedding.shard_1.weight", shards[1], "F8_E4M3")])
+            with self.assertRaises(S.ConvertError):
+                S.PleFp8([str(a), str(b)])
+            # a shard whose header claims more rows than its bytes hold, or with no shard number, is refused
+            for bad in [(stem + "shard_1.weight", shards[1], "F8_E4M3", [6, S.PLE_DIM]),
+                        (stem + "shard_-1.weight", shards[1], "F8_E4M3"),
+                        (stem + "shard_a.weight", shards[1], "F8_E4M3")]:
+                write(a, [bad])
+                with self.assertRaises(S.ConvertError, msg=bad[0]):
+                    S.PleFp8([str(a), str(b)])
             # a missing shard is refused, not silently dropped
             write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
             with self.assertRaises(S.ConvertError):
