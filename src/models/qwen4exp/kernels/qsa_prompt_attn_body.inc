@@ -419,29 +419,30 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 // ---- v3 (int8 KV; adapted from Infernix, Apache-2.0, see THIRD_PARTY_LICENSES): each warp owns whole 16-cell tiles (cells w, w+4, ... of the list), runs q.k and p.v over all
 // 256 dims with a single FP16 MMA (FP32 accumulate) and keeps its own online softmax and output accumulators in
 // registers. Warps never sync during the loop; one merge at the end combines the four partial softmaxes. Each warp
-// gathers its own tiles with cp.async into a private double-buffered stage.
+// gathers its own tiles with cp.async into a private stage of one K tile and one V tile: the next tile's K streams in
+// while the softmax and p.v run, its V while q.k runs. The int8 stage is that small (42.5 KB a block) so two blocks
+// fit in an SM's 100 KB; with a double-buffered stage (76 KB) one did, and the kernel stalled on latency.
 constexpr int TILE = 16;                   // cells per warp tile
 constexpr int NWARP = THREADS / 32;
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
 constexpr int STAGE_BYTES = 2 * TILE * KROW + 2 * TILE * 8;   // K codes, V codes, K scales, V scales (4 halves a cell)
-constexpr int OSTRIDE = HD + 16;           // merge row stride in floats
+constexpr int OSTRIDE = HD / 2 + 16;       // merge row stride in floats (the merge runs in two halves of the dims)
 
 constexpr int F16_ROW = HD * 2;                 // bytes of one fp16 K or V row
 constexpr int F16_TILE_BYTES = TILE * F16_ROW;  // one fp16 K (or V) tile
 
-// F16: fp16 K and V, no scales; a warp's stage is one K tile and one V tile, each refilled as soon as it is consumed.
+// F16: fp16 K and V, no scales: a K tile and a V tile. int8: the codes and scales of one tile.
 template <bool F16>
 struct Smem3 {
-    static constexpr int STAGE = F16 ? F16_TILE_BYTES : STAGE_BYTES;
+    static constexpr int STAGE = F16 ? 2 * F16_TILE_BYTES : STAGE_BYTES;
     alignas(16) unsigned char q[16 * QROW];
-    alignas(16) unsigned char stage[NWARP][2][STAGE];
+    alignas(16) unsigned char stage[NWARP][STAGE];
     float qmax[NWARP];
     float mw[NWARP][16];
     float lw[NWARP][16];
 };
-static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * F16_TILE_BYTES, "merge rows overlay the stages");
-static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * STAGE_BYTES, "merge rows overlay the stages");
+static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * STAGE_BYTES, "merge rows overlay the stages");
 
 // 16-byte chunk c of row r lives at c ^ (r & 7): the rows one ldmatrix reads hit distinct banks.
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
@@ -560,36 +561,34 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     __syncthreads();
 
     const int n_tiles = (n + TILE - 1) / TILE;
-    unsigned char* stg = &S.stage[warp][0][0];
+    unsigned char* stg = &S.stage[warp][0];
     auto cell_of = [&](int tile) -> int {
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
     };
-    // Gathers a tile's K and V codes and scales into stage s; cells past the list are zero-filled.
-    auto issue = [&](int cell, int s) {
+    // Gathers a tile's int8 K (v = 0) or V (v = 1) codes and their scales into the stage; cells past the list are
+    // zero-filled. Stage layout: K codes, V codes, K scales, V scales.
+    auto issue = [&](int cell, int v) {
         long long r = -1;
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
             r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
-        unsigned char* k_s = stg + s * STAGE_BYTES;
-        unsigned char* v_s = k_s + TILE * KROW;
+        unsigned char* dst = stg + v * TILE * KROW;
+        const int8_t* pool = v ? p.v_q : p.k_q;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
             const long long rr = __shfl_sync(0xffffffffu, r, row);
             const bool ok = rr >= 0;
             const size_t off = ok ? (size_t) rr * HD + c * 16 : 0;
-            cp_async_zfill<16>(k_s + swz16(row, KROW, c), p.k_q + off, ok);
-            cp_async_zfill<16>(v_s + swz16(row, KROW, c), p.v_q + off, ok);
+            cp_async_zfill<16>(dst + swz16(row, KROW, c), pool + off, ok);
         }
         const bool ok = r >= 0;
         const int row = lane & 15;
-        if (lane < 16)
-            cp_async_zfill<8>(v_s + TILE * KROW + row * 8, ok ? (const void*) (p.k_scale + r * 4) : (const void*) p.k_scale, ok);
-        else
-            cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8,
-                              ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
+        const uint16_t* sc = v ? p.v_scale : p.k_scale;
+        if ((lane >> 4) == v)
+            cp_async_zfill<8>(stg + 2 * TILE * KROW + v * TILE * 8 + row * 8, ok ? (const void*) (sc + r * 4) : (const void*) sc, ok);
     };
 
     // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list are zero-filled
@@ -615,45 +614,29 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
+    // a tile's K (v = 0) or V (v = 1) into the stage
+    auto fetch = [&](int cell, int v) {
+        if constexpr (F16) issue_f16(cell, v ? p.v_pool : p.k_pool, stg + v * F16_TILE_BYTES);
+        else issue(cell, v);
+    };
+    const unsigned char* k_s = stg;
+    const unsigned char* v_s = stg + (F16 ? F16_TILE_BYTES : TILE * KROW);
+    const __half* ksc = F16 ? nullptr : reinterpret_cast<const __half*>(stg + 2 * TILE * KROW);
+    const __half* vsc = F16 ? nullptr : reinterpret_cast<const __half*>(stg + 2 * TILE * KROW + TILE * 8);
+
+    // K and V of the first tile, one group each; the next tile's cells wait in cell_a
     int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
-    int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
-    if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
-        if (my_tiles > 0) issue_f16(cell_a, p.k_pool, stg);
-        cp_async_commit();
-        if (my_tiles > 0) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
-        cp_async_commit();
-        cell_a = cell_b;
-    } else {
-        if (my_tiles > 0) issue(cell_a, 0);
-        cp_async_commit();
-        cell_a = cell_b;
-        cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
-    }
+    if (my_tiles > 0) fetch(cell_a, 0);
+    cp_async_commit();
+    if (my_tiles > 0) fetch(cell_a, 1);
+    cp_async_commit();
+    cell_a = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
     for (int j = 0; j < my_tiles; ++j) {
-        const int st = j & 1, tile = warp + j * NWARP;
-        const unsigned char* k_s;
-        const unsigned char* v_s;
-        const __half* ksc = nullptr;
-        const __half* vsc = nullptr;
-        if constexpr (F16) {
-            cp_async_wait1();   // this tile's K is in (its V may still be coming)
-            __syncwarp();
-            k_s = stg;
-            v_s = stg + F16_TILE_BYTES;
-        } else {
-            if (j + 1 < my_tiles) issue(cell_a, st ^ 1);
-            cp_async_commit();
-            cell_a = cell_b;
-            cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
-            cp_async_wait1();
-            __syncwarp();
-            k_s = stg + st * STAGE_BYTES;
-            v_s = k_s + TILE * KROW;
-            ksc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
-            vsc = ksc + TILE * 4;
-        }
+        const int tile = warp + j * NWARP;
+        cp_async_wait1();   // this tile's K is in (its V may still be coming)
+        __syncwarp();
 
         // q.k: 16 k steps per cell pair; each 64-dim group's partial is scaled by that group's K scale
         float score[2][4];
@@ -698,11 +681,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
-        if constexpr (F16) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
-            __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.k_pool, stg);
-            cp_async_commit();
-        }
+        // K (and its scales) is consumed: the next tile's K streams in while the softmax and p.v run
+        __syncwarp();
+        if (j + 1 < my_tiles) fetch(cell_a, 0);
+        cp_async_commit();
 
         // online softmax over the tile (log2 domain); cells past the list are masked
         float bm0 = -INFINITY, bm1 = -INFINITY;
@@ -765,14 +747,12 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma16816(o[c / 2][0], pa, r);
                 mma16816(o[c / 2][1], pa, r + 2);
             }
-            __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
-            cp_async_commit();
-            cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
         } else {
         // p.v: B = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
         {
+            cp_async_wait1();   // this tile's V and its scales are in (the next K may still be coming)
+            __syncwarp();
             const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
             float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
 #pragma unroll
@@ -807,7 +787,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
+        // V (and its scales) is consumed: the next tile's V streams in while its q.k runs
         __syncwarp();
+        if (j + 1 < my_tiles) fetch(cell_a, 1);
+        cp_async_commit();
+        cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
     }
     cp_async_wait0();
 
@@ -833,11 +817,15 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         M1 = fmaxf(M1, S.mw[w][gid + 8]);
     }
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
-    float* mrg = reinterpret_cast<float*>(&S.stage[0][0][0]);
+    // in two halves of the dims (128 each), so the merge rows fit over the stages
+    float* mrg = reinterpret_cast<float*>(&S.stage[0][0]);
 #pragma unroll
-    for (int b = 0; b < 16; ++b) {
-        float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE;
-        float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE;
+    for (int half = 0; half < 2; ++half) {
+    if (half) __syncthreads();   // the first half's rows are read
+#pragma unroll
+    for (int b = 8 * half; b < 8 * half + 8; ++b) {
+        float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE - HD / 2 * half;
+        float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE - HD / 2 * half;
         if constexpr (F16) {   // o[b][h] holds dims 16 b + 8 h + 2 lid, +1
             const int d = 16 * b + 2 * lid;
             *reinterpret_cast<float2*>(r0 + d) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
@@ -856,8 +844,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
     }
     __syncthreads();
-    for (int i = t; i < G * HD / 4; i += THREADS) {
-        const int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+    for (int i = t; i < G * HD / 8; i += THREADS) {
+        const int r = i / (HD / 8), d = (i % (HD / 8)) * 4;
         float L = 0.0f;
         float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
         float Mr = -INFINITY;
@@ -871,8 +859,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
         }
         const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-        *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) =
+        *reinterpret_cast<float4*>(attn + (size_t) r * HD + HD / 2 * half + d) =
             make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+    }
     }
 }
 
