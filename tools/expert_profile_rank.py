@@ -85,13 +85,13 @@ def coverage(ranked, holdout_families, n_layers, n_expert, top_k):
     return hit / total if total else 0.0
 
 
-def write_profile(path, n_layers, n_expert, ranked):
+def write_profile(path, n_layers, n_expert, ranked, slots=0):
     table = [-1] * (n_layers * n_expert)
     pairs = []
     for r, (l, e) in enumerate(ranked):
         table[l * n_expert + e] = r
         pairs.extend((l, e))
-    header = struct.pack("<5I", 1, n_layers, n_expert, len(ranked), len(ranked))
+    header = struct.pack("<5I", 1, n_layers, n_expert, slots or len(ranked), len(ranked))
     body = struct.pack("<%dH" % len(pairs), *pairs) if pairs else b""
     body += struct.pack("<%di" % len(table), *table)
     tmp = Path(str(path) + ".tmp")
@@ -105,10 +105,11 @@ def main(argv=None):
     ap.add_argument("counts", help="directory of per-family count JSON files")
     ap.add_argument("--holdout", help="directory of held-out family JSON files to score against")
     ap.add_argument("--top-k", type=int, default=0, help="experts per layer for holdout coverage")
+    ap.add_argument("--slots", type=int, default=0, help="header slot count (default: every pair)")
     args = ap.parse_args(argv)
     n_layers, n_expert, families = load_dir(args.counts)
     ranked = rank_pairs(n_layers, n_expert, families, "maxmin")
-    write_profile(Path(args.out), n_layers, n_expert, ranked)
+    write_profile(Path(args.out), n_layers, n_expert, ranked, args.slots)
     if args.holdout:
         _, _, holdout = load_dir(args.holdout)
         top_k = args.top_k or max(1, n_expert // 2)
