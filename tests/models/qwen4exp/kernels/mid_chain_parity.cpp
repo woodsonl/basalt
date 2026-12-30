@@ -122,6 +122,7 @@ static int a3b_parity(bool hash) {
     const int RB = TB + 1;   // the output buffers' rows: one past the widest window, to see a write past it
     K::mid_chain_init();
     for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
+    K::mid_chain_ready(N, 23, 21, 12);
     std::mt19937 rng(29);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) RB * C), *z = zf((size_t) RB * ZV), *hh = zf((size_t) RB * C), *gate = zf(RB * HV), *beta = zf(RB * HV);
@@ -139,14 +140,15 @@ static int a3b_parity(bool hash) {
         CK(cudaMemcpy(xq, h.data(), h.size(), cudaMemcpyHostToDevice));
     }
     struct L3 {
-        int ty; uint8_t *wq, *wz, *wo; K::DecRecArgs rec;
+        int ty, tz, to; uint8_t *wq, *wz, *wo; K::DecRecArgs rec;   // tz, to: the z and output types, ty's but in the mixed triple
         std::vector<uint8_t> hq, hz, ho;   // host copies (CPU reference)
     };
     std::vector<L3> ls;
-    for (const int ty : {14, 8, K::kNativeI8Row}) {
+    // the last triple mixes K-quant types: the wide picker takes its instance from the qkv type alone
+    for (const std::array<int, 3> tt : {std::array<int, 3>{14, 14, 14}, {8, 8, 8}, {K::kNativeI8Row, K::kNativeI8Row, K::kNativeI8Row}, {23, 21, 12}}) {
         L3 l{};
-        l.ty = ty;
-        l.hq = rand_weights_host(ty, NQ, N, rng); l.hz = rand_weights_host(ty, NZ, N, rng); l.ho = rand_weights_host(ty, NO, ZV, rng);
+        l.ty = tt[0]; l.tz = tt[1]; l.to = tt[2];
+        l.hq = rand_weights_host(l.ty, NQ, N, rng); l.hz = rand_weights_host(l.tz, NZ, N, rng); l.ho = rand_weights_host(l.to, NO, ZV, rng);
         l.wq = upload(l.hq); l.wz = upload(l.hz); l.wo = upload(l.ho);
         K::DecRecArgs& a = l.rec;
         a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
@@ -183,7 +185,7 @@ static int a3b_parity(bool hash) {
     double cpu_rel = 0;
     {   // the int8-row form keeps its output projection in the chain at n_in 4096 on any grid; at n_in 2048 dense_sk adds
         // in the pair kernel's order, which the out phase does not, so there the layout rule alone decides
-        const L3& l8 = ls.back();
+        const L3& l8 = ls[2];
         uint8_t* w2 = upload(rand_weights_host(K::kNativeI8Row, NO, 2048, rng));
         const bool at4096 = K::mid_chain_out_exact(l8.ty, l8.wo, ZV, NO), at2048 = K::mid_chain_out_exact(l8.ty, w2, 2048, NO);
         const bool rule2048 = K::dense_tc_layout(l8.ty, 2048, NO, w2) == K::DenseTcLayout::one;
@@ -224,9 +226,9 @@ static int a3b_parity(bool hash) {
     for (const L3& l : ls) {
         auto margs = [&](int T, int grid) {
             K::MidChainArgs a;
-            a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
+            a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = l.ty; a.type_z = l.tz; a.type_o = l.to;
             a.rec = l.rec; a.bo = bo;
-            a.out = K::mid_chain_out_exact(l.ty, l.wo, ZV, NO);
+            a.out = K::mid_chain_out_exact(l.to, l.wo, ZV, NO);
             return a;
         };
         const bool out = margs(1, 0).out;
@@ -238,6 +240,12 @@ static int a3b_parity(bool hash) {
             K::MidChainArgs w = margs(TB, 0);
             w.last_depth = &depth;
             if (K::mid_chain_supported(w)) { std::printf("  type %d: a %d-row window took a sibling row\n", l.ty, TB); ++bad; }
+            for (int T = K::kMidChainMaxT + 1; T <= TB + 1 && !hash; ++T) {   // each wide width as the widest, never past it, never stamped
+                K::MidChainArgs v = margs(T, 0);
+                if (K::mid_chain_supported(v) != (T <= TM)) { std::printf("  type %d: T=%d support %d\n", l.ty, T, !(T <= TM)); ++bad; }
+                v.stamps = sd;
+                if (K::mid_chain_supported(v)) { std::printf("  type %d: a stamped %d-row window was taken\n", l.ty, T); ++bad; }
+            }
         }
         for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 24, 16}) {
             if (hash && grid != 0) continue;
@@ -251,9 +259,9 @@ static int a3b_parity(bool hash) {
                 clear();
                 {
                     K::PdlScope ps(false);
-                    K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, T, s);
+                    K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.tz, l.wz, z, NZ, xq, N, T, s);
                     K::dec_gdn_rec(l.rec, T, s);
-                    if (out || hash) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
+                    if (out || hash) K::dense_tc(l.to, l.wo, yq, bo, ZV, NO, T, s);
                 }
                 CK(cudaStreamSynchronize(s));
                 const auto ref = snap(T);
@@ -284,7 +292,7 @@ static int a3b_parity(bool hash) {
                         a.ord = i % 2;
                         a.rec_flags = i >= 2;
                         K::mid_chain(a, s);
-                        if (hash && !out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);   // verify's separate output projection
+                        if (hash && !out) K::dense_tc(l.to, l.wo, yq, bo, ZV, NO, T, s);   // verify's separate output projection
                     }
                     CK(cudaStreamSynchronize(s));
                     check(i >= 2 ? "per-head flags" : i ? "second launch" : "first launch");
@@ -361,7 +369,7 @@ static int a3b_parity(bool hash) {
             if (prefix) { std::printf("  type %d grid %d: T-prefix %zu differing bytes\n", l.ty, grid, prefix); ++bad; }
             // the projections against a double-precision CPU reference, from the q8_1 rows the chain reads, on the device's
             // grid and on 48
-            if (grid == 0 || grid == 48)
+            if ((grid == 0 || grid == 48) && l.tz == l.ty)   // the reference dequantizes Q6_K, Q8_0 and int8 rows
                 for (const int T : {3, TM}) {
                     const auto& g = got_t[T];
                     auto f32 = [&](size_t k, size_t i) { float v; std::memcpy(&v, &g[k][i * 4], 4); return v; };
