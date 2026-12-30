@@ -113,7 +113,7 @@ static int a3b_parity() {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
-    const int TB = K::kMidChainWideT;   // the buffers' rows
+    const int TB = 16;   // the buffers' rows: kMidChainWideT, spelled out so that the test also builds against a mid chain without it
     K::mid_chain_init();
     for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
     std::mt19937 rng(29);

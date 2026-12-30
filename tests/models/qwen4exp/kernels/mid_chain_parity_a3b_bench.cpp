@@ -20,12 +20,14 @@ namespace mid_chain_parity_test {
 // phase times from its stamps.  Timing only: the inputs are random and nothing is compared.  `ty` is the three
 // projections' type: Q6_K, or the int8-row form (--i8), which also times the output projection in the chain against the
 // chain without it followed by dense_tc, and has no stamping instance. tq: another type for the qkv projection (--qkv),
-// so that the kernel with run-time types runs; then neither the one-projection launch nor the stamps.
+// so that the kernel with run-time types runs; then neither the one-projection launch nor the stamps.  Windows of 9 to 17
+// rows time the three kernels and what the verify recorder launches at that width: the mid chain where mid_chain_supported
+// takes it (with dense_tc after it when the output projection is not in the chain), else the three kernels.
 int a3b_bench(int ty, int tq) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N;
-    const int TM = K::kMidChainMaxT, NL = 48, reps = 20;
+    const int TM = 17, NL = 48, reps = 20;   // the buffers' rows: one past the widest window the mid chain takes
     K::mid_chain_init();
     K::mid_chain_ready(N, tq, ty, ty);
     K::mid_chain_ready(N, tq, ty, ty, true);
@@ -82,15 +84,17 @@ int a3b_bench(int ty, int tq) {
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    enum { kChain, kPair, kOldPair, kDense, kChainOut, kChainThenDense, kUnfused, kModes };
+    enum { kChain, kPair, kOldPair, kDense, kChainOut, kChainThenDense, kUnfused, kVerify, kModes };
     const char* names[] = {"mid_chain (pair + recurrence)", "mid_chain pair only", "dense_tc_pair (today's pair kernel)", "dense_tc, same bytes as one projection",
-                           "mid_chain, output projection in it", "mid_chain without it, then dense_tc", "dense_tc_pair, dec_gdn_rec, dense_tc"};
+                           "mid_chain, output projection in it", "mid_chain without it, then dense_tc", "dense_tc_pair, dec_gdn_rec, dense_tc",
+                           "what verify launches at this width"};
     std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
     const bool dense_ok = tq == ty && K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
-    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17}) {
         for (int m = 0; m < kModes; ++m) {
             if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
             if ((m == kChainOut || m == kChainThenDense) && ty != K::kNativeI8Row) continue;
+            if (T > K::kMidChainMaxT && m != kOldPair && m != kDense && m != kUnfused && m != kVerify) continue;
             cudaGraph_t g; cudaGraphExec_t ge;
             CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
             for (int i = 0; i < NL; ++i) {
@@ -104,7 +108,11 @@ int a3b_bench(int ty, int tq) {
                     if (m == kChainThenDense) K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
                 } else if (m == kOldPair) {
                     K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
-                } else if (m == kUnfused) {
+                } else if (m == kVerify && K::mid_chain_supported(margs(ls[i], T, i))) {
+                    const K::MidChainArgs a = margs(ls[i], T, i);
+                    K::mid_chain(a, s);
+                    if (!a.out) K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
+                } else if (m == kUnfused || m == kVerify) {
                     K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
                     K::dec_gdn_rec(ls[i].rec, T, s);
                     K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
