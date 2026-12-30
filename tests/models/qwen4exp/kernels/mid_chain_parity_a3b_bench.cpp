@@ -90,7 +90,7 @@ int a3b_bench(int ty, int tq) {
                            "what verify launches at this width"};
     std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
     const bool dense_ok = tq == ty && K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
-    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17}) {
+    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17}) {
         for (int m = 0; m < kModes; ++m) {
             if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
             if ((m == kChainOut || m == kChainThenDense) && ty != K::kNativeI8Row) continue;

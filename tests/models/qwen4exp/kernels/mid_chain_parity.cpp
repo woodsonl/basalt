@@ -11,6 +11,7 @@
 //     build/mid_chain_parity [iters] [--hold <ms>]
 //     build/mid_chain_parity --a3b-bench [--i8 | --qkv <type>]   (timing only, Qwen4-35B-A3B's widths: see a3b_bench)
 //     build/mid_chain_parity --a3b-parity  (bitwise against the replaced kernels at Qwen4-35B-A3B's widths: see a3b_parity)
+//     build/mid_chain_parity --a3b-hash    (one hash of what verify launches at those widths, to compare against a build of main)
 //
 // --hold: one launch with enough SMs held by another stream's kernel for <ms> (as a host-gated spin kernel beside it
 // would hold it; the decode graph keeps every side branch away from the mid chain).  Held for less than the wait bound
@@ -109,7 +110,10 @@ struct Bufs {
 // Q8_0 and int8-row projections.  The grids include 48, fewer CTAs than the output projection's 128 tiles, where a CTA
 // takes several out tiles.  mid_chain_out_exact keeps the int8-row output projection in the chain at this width and
 // leaves a 2048-wide one to the layout rule.
-static int a3b_parity() {
+// --a3b-hash: on the device's grid, T = 1..16, the outputs of what the verify recorder launches (the chain where
+// mid_chain_supported takes the window, else the replaced kernels), one hash over every type and width, and the largest
+// error against the CPU reference relative to its largest value; the same in a build of main, which has no wide instance.
+static int a3b_parity(bool hash) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
@@ -173,6 +177,8 @@ static int a3b_parity() {
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     int bad = 0, runs = 0, stamped = 0, cpu_checked = 0;
+    unsigned long long fnv = 1469598103934665603ull;
+    double cpu_rel = 0;
     {   // the int8-row form keeps its output projection in the chain at n_in 4096 on any grid; at n_in 2048 dense_sk adds
         // in the pair kernel's order, which the out phase does not, so there the layout rule alone decides
         const L3& l8 = ls.back();
@@ -222,9 +228,9 @@ static int a3b_parity() {
             return a;
         };
         const bool out = margs(1, 0).out;
-        const int TM = K::mid_chain_supported(margs(TB, 0)) ? TB : K::kMidChainMaxT;
+        const int TM = hash || K::mid_chain_supported(margs(TB, 0)) ? TB : K::kMidChainMaxT;
         // the wide instance: types 14 and int8 rows have it, Q8_0 does not, and it takes no sibling row
-        if ((TM == TB) != (l.ty != 8)) { std::printf("  type %d: wide instance %s\n", l.ty, TM == TB ? "present" : "missing"); ++bad; }
+        if (!hash && (TM == TB) != (l.ty != 8)) { std::printf("  type %d: wide instance %s\n", l.ty, TM == TB ? "present" : "missing"); ++bad; }
         {
             static const int32_t depth = 1;
             K::MidChainArgs w = margs(TB, 0);
@@ -232,6 +238,7 @@ static int a3b_parity() {
             if (K::mid_chain_supported(w)) { std::printf("  type %d: a %d-row window took a sibling row\n", l.ty, TB); ++bad; }
         }
         for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 24, 16}) {
+            if (hash && grid != 0) continue;
             if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
             std::vector<std::vector<std::vector<uint8_t>>> got_t(TM + 1);   // each window's outputs from the chain
             for (int T = 1; T <= TM; ++T) {
@@ -244,6 +251,7 @@ static int a3b_parity() {
                 }
                 CK(cudaStreamSynchronize(s));
                 const auto ref = snap(T);
+                if (hash && !K::mid_chain_supported(margs(T, grid))) { got_t[T] = ref; continue; }   // verify launches the replaced kernels
                 auto check = [&](const char* what) {
                     const auto got = snap(T);
                     ++runs;
@@ -358,14 +366,21 @@ static int a3b_parity() {
                     std::printf("  type %d grid %d CPU double reference (T=%d, vs the q8_1 rows the chain reads): max abs error qkv %.3g (max |y| %.3g), z %.3g (%.3g), out %s%.3g (%.3g)\n",
                                 l.ty, grid ? grid : sms, T, e_q, n_q, e_z, n_z, out ? "" : "not in the chain ", e_o, n_o);
                     if (e_q > 1e-3 * n_q || e_z > 1e-3 * n_z || e_o > 1e-3 * n_o) { std::printf("CPU reference: too far\n"); ++bad; }
+                    cpu_rel = std::max({cpu_rel, e_q / n_q, e_z / n_z, out ? e_o / n_o : 0.0});
                     ++cpu_checked;
                 }
+            if (hash)   // FNV-1a over every output of every width, in order
+                for (int T = 1; T <= TM; ++T)
+                    for (size_t k = 0; k < outs.size(); ++k)
+                        if (out || std::strcmp(outs[k].name, "bo") != 0)
+                            for (const uint8_t c : got_t[T][k]) fnv = (fnv ^ c) * 1099511628211ull;
             std::printf("  type %d grid %d (%s): T=1..%d compared, T-prefix %zu%s\n", l.ty, grid ? grid : sms, (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin",
                         TM, prefix, out ? ", output projection in the chain" : "");
         }
     }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("a3b parity: %s\n", cudaGetErrorString(e)); return 1; }
+    if (hash && bad == 0 && cpu_checked > 0) { std::printf("verify outputs T=1..%d: hash %016llx cpu_rel %.3g\n", TB, fnv, cpu_rel); return 0; }
     if (bad == 0 && runs > 0 && cpu_checked > 0)
         std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record), %d windows within the CPU reference\n",
                     runs, stamped, cpu_checked);
@@ -385,7 +400,7 @@ int main(int argc, char** argv) {
             return a3b_bench(ty, tq);
         }
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--a3b-parity") == 0) return a3b_parity();
+        if (std::strcmp(argv[i], "--a3b-parity") == 0 || std::strcmp(argv[i], "--a3b-hash") == 0) return a3b_parity(argv[i][6] == 'h');
     const int iters = argc > 1 ? std::atoi(argv[1]) : 20;
     int hold_ms = -1;
     for (int i = 1; i + 1 < argc; ++i)
