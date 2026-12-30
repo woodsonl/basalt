@@ -118,14 +118,15 @@ static int a3b_parity(bool hash) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
-    const int TB = 16;   // the buffers' rows: kMidChainWideT, spelled out so that the test also builds against a mid chain without it
+    const int TB = 16;   // the widest window: kMidChainWideT, spelled out so that the test also builds against a mid chain without it
+    const int RB = TB + 1;   // the output buffers' rows: one past the widest window, to see a write past it
     K::mid_chain_init();
     for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
     std::mt19937 rng(29);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
-    float *qkv = zf((size_t) TB * C), *z = zf((size_t) TB * ZV), *hh = zf((size_t) TB * C), *gate = zf(TB * HV), *beta = zf(TB * HV);
-    float *yrec = zf((size_t) TB * ZV), *bo = zf((size_t) TB * NO), *x = upload(randn((size_t) TB * N, 1.f, rng));
-    const size_t yqb = (size_t) TB * (ZV / 32) * 36;
+    float *qkv = zf((size_t) RB * C), *z = zf((size_t) RB * ZV), *hh = zf((size_t) RB * C), *gate = zf(RB * HV), *beta = zf(RB * HV);
+    float *yrec = zf((size_t) RB * ZV), *bo = zf((size_t) RB * NO), *x = upload(randn((size_t) TB * N, 1.f, rng));
+    const size_t yqb = (size_t) RB * (ZV / 32) * 36;
     uint8_t* xq = upload(std::vector<uint8_t>((size_t) TB * (N / 32) * 36));
     uint8_t* yq = upload(std::vector<uint8_t>(yqb));
     {   // q8_1 rows with finite scales: a half scale and sum, then 32 int8 values, per block
@@ -166,7 +167,7 @@ static int a3b_parity(bool hash) {
     struct Out { const char* name; void* p; size_t per_row; };
     const std::vector<Out> outs = {{"qkv", qkv, (size_t) C * 4}, {"z", z, (size_t) ZV * 4}, {"h", hh, (size_t) C * 4}, {"gate", gate, (size_t) HV * 4},
                                    {"beta", beta, (size_t) HV * 4}, {"y", yrec, (size_t) ZV * 4}, {"yq", yq, (size_t) (ZV / 32) * 36}, {"bo", bo, (size_t) NO * 4}};
-    auto clear = [&] { for (const Out& o : outs) CK(cudaMemset(o.p, 0xff, o.per_row * TB)); };
+    auto clear = [&] { for (const Out& o : outs) CK(cudaMemset(o.p, 0xff, o.per_row * RB)); };
     auto snap = [&](int T) {
         std::vector<std::vector<uint8_t>> v;
         for (const Out& o : outs) { std::vector<uint8_t> h(o.per_row * T); CK(cudaMemcpy(h.data(), o.p, h.size(), cudaMemcpyDeviceToHost)); v.push_back(h); }
@@ -177,7 +178,7 @@ static int a3b_parity(bool hash) {
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    int bad = 0, runs = 0, stamped = 0, cpu_checked = 0;
+    int bad = 0, runs = 0, stamped = 0, cpu_checked = 0, hashed = 0;
     unsigned long long fnv = 1469598103934665603ull;
     double cpu_rel = 0;
     {   // the int8-row form keeps its output projection in the chain at n_in 4096 on any grid; at n_in 2048 dense_sk adds
@@ -240,7 +241,11 @@ static int a3b_parity(bool hash) {
         }
         for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 24, 16}) {
             if (hash && grid != 0) continue;
-            if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
+            if (grid > sms || !K::mid_chain_supported(margs(1, grid))) {
+                std::printf("  type %d grid %d: not supported\n", l.ty, grid);
+                bad += hash;   // the hash covers every type on the device's grid
+                continue;
+            }
             std::vector<std::vector<std::vector<uint8_t>>> got_t(TM + 1);   // each window's outputs from the chain
             for (int T = 1; T <= TM; ++T) {
                 clear();
@@ -248,7 +253,7 @@ static int a3b_parity(bool hash) {
                     K::PdlScope ps(false);
                     K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, T, s);
                     K::dec_gdn_rec(l.rec, T, s);
-                    if (out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
+                    if (out || hash) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
                 }
                 CK(cudaStreamSynchronize(s));
                 const auto ref = snap(T);
@@ -262,7 +267,7 @@ static int a3b_parity(bool hash) {
                         for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
                         if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes\n", l.ty, grid, T, what, outs[k].name, d); ++bad; }
                     }
-                    const auto all = snap(TB);   // the rows past the window keep clear()'s bytes
+                    const auto all = snap(RB);   // the rows past the window keep clear()'s bytes
                     for (size_t k = 0; k < outs.size(); ++k) {
                         size_t w = 0;
                         for (size_t j = outs[k].per_row * T; j < all[k].size(); ++j) w += all[k][j] != 0xff;
@@ -279,6 +284,7 @@ static int a3b_parity(bool hash) {
                         a.ord = i % 2;
                         a.rec_flags = i >= 2;
                         K::mid_chain(a, s);
+                        if (hash && !out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);   // verify's separate output projection
                     }
                     CK(cudaStreamSynchronize(s));
                     check(i >= 2 ? "per-head flags" : i ? "second launch" : "first launch");
@@ -376,18 +382,21 @@ static int a3b_parity(bool hash) {
                     cpu_rel = std::max({cpu_rel, e_q / n_q, e_z / n_z, out ? e_o / n_o : 0.0});
                     ++cpu_checked;
                 }
-            if (hash)   // FNV-1a over every output of every width, in order
-                for (int T = 1; T <= TM; ++T)
+            if (hash)   // FNV-1a over every output of every width, in order, the output projection included
+                for (int T = 1; T <= TM; ++T, ++hashed)
                     for (size_t k = 0; k < outs.size(); ++k)
-                        if (out || std::strcmp(outs[k].name, "bo") != 0)
-                            for (const uint8_t c : got_t[T][k]) fnv = (fnv ^ c) * 1099511628211ull;
+                        for (const uint8_t c : got_t[T][k]) fnv = (fnv ^ c) * 1099511628211ull;
             std::printf("  type %d grid %d (%s): T=1..%d compared, T-prefix %zu%s\n", l.ty, grid ? grid : sms, (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin",
                         TM, prefix, out ? ", output projection in the chain" : "");
         }
     }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("a3b parity: %s\n", cudaGetErrorString(e)); return 1; }
-    if (hash && bad == 0 && cpu_checked > 0) { std::printf("verify outputs T=1..%d: hash %016llx cpu_rel %.3g\n", TB, fnv, cpu_rel); return 0; }
+    if (hash) {   // every type at every width, or no hash
+        if (bad == 0 && cpu_checked > 0 && hashed == (int) ls.size() * TB) { std::printf("verify outputs T=1..%d: hash %016llx cpu_rel %.3g\n", TB, fnv, cpu_rel); return 0; }
+        std::printf("mid_chain_parity --a3b-hash: %d differing outputs, %d of %d windows hashed, %d CPU reference windows\n", bad, hashed, (int) ls.size() * TB, cpu_checked);
+        return 1;
+    }
     if (bad == 0 && runs > 0 && cpu_checked > 0)
         std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record), %d windows within the CPU reference\n",
                     runs, stamped, cpu_checked);
