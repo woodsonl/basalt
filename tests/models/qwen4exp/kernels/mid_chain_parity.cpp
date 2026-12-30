@@ -99,7 +99,8 @@ struct Bufs {
 }  // namespace
 
 // --a3b-parity: the mid chain at Qwen4-35B-A3B's widths against the kernels it replaces (dense_tc_pair, dec_gdn_rec, and the
-// output projection when the chain has it), bit for bit on every output, T = 1..kMidChainMaxT, on the device's grid and on
+// output projection when the chain has it), bit for bit on every output, T = 1..kMidChainMaxT and,
+// for the types that have the wide instance, on to kMidChainWideT, on the device's grid and on
 // smaller ones: 2 x the value heads and up take the qkv-first split (the rec CTAs stream no z tiles), fewer deal the tiles
 // round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
 // sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
@@ -112,18 +113,18 @@ static int a3b_parity() {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
-    const int TM = K::kMidChainMaxT;
+    const int TB = K::kMidChainWideT;   // the buffers' rows
     K::mid_chain_init();
     for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
     std::mt19937 rng(29);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
-    float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
-    float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * NO), *x = upload(randn((size_t) TM * N, 1.f, rng));
-    const size_t yqb = (size_t) TM * (ZV / 32) * 36;
-    uint8_t* xq = upload(std::vector<uint8_t>((size_t) TM * (N / 32) * 36));
+    float *qkv = zf((size_t) TB * C), *z = zf((size_t) TB * ZV), *hh = zf((size_t) TB * C), *gate = zf(TB * HV), *beta = zf(TB * HV);
+    float *yrec = zf((size_t) TB * ZV), *bo = zf((size_t) TB * NO), *x = upload(randn((size_t) TB * N, 1.f, rng));
+    const size_t yqb = (size_t) TB * (ZV / 32) * 36;
+    uint8_t* xq = upload(std::vector<uint8_t>((size_t) TB * (N / 32) * 36));
     uint8_t* yq = upload(std::vector<uint8_t>(yqb));
     {   // q8_1 rows with finite scales: a half scale and sum, then 32 int8 values, per block
-        std::vector<uint8_t> h((size_t) TM * (N / 32) * 36);
+        std::vector<uint8_t> h((size_t) TB * (N / 32) * 36);
         for (size_t k = 0; k < h.size(); k += 36) {
             const uint16_t d = sane_half(rng), sm = sane_half(rng);
             std::memcpy(&h[k], &d, 2); std::memcpy(&h[k + 2], &sm, 2);
@@ -160,7 +161,7 @@ static int a3b_parity() {
     struct Out { const char* name; void* p; size_t per_row; };
     const std::vector<Out> outs = {{"qkv", qkv, (size_t) C * 4}, {"z", z, (size_t) ZV * 4}, {"h", hh, (size_t) C * 4}, {"gate", gate, (size_t) HV * 4},
                                    {"beta", beta, (size_t) HV * 4}, {"y", yrec, (size_t) ZV * 4}, {"yq", yq, (size_t) (ZV / 32) * 36}, {"bo", bo, (size_t) NO * 4}};
-    auto clear = [&] { for (const Out& o : outs) CK(cudaMemset(o.p, 0xff, o.per_row * TM)); };
+    auto clear = [&] { for (const Out& o : outs) CK(cudaMemset(o.p, 0xff, o.per_row * TB)); };
     auto snap = [&](int T) {
         std::vector<std::vector<uint8_t>> v;
         for (const Out& o : outs) { std::vector<uint8_t> h(o.per_row * T); CK(cudaMemcpy(h.data(), o.p, h.size(), cudaMemcpyDeviceToHost)); v.push_back(h); }
@@ -185,7 +186,7 @@ static int a3b_parity() {
     }
     unsigned long long* sd;
     CK(cudaMalloc(&sd, (size_t) K::kMidStampCtas * K::kMidStampPts * 8));
-    std::vector<uint8_t> xqh((size_t) TM * (N / 32) * 36);
+    std::vector<uint8_t> xqh((size_t) TB * (N / 32) * 36);
     CK(cudaMemcpy(xqh.data(), xq, xqh.size(), cudaMemcpyDeviceToHost));
     // the CPU reference: a q8_1 row dequantized, a weight row dequantized, their dot in double precision
     auto deqx = [&](const std::vector<uint8_t>& q, int nin, int t, std::vector<double>& xd) {
@@ -221,6 +222,15 @@ static int a3b_parity() {
             return a;
         };
         const bool out = margs(1, 0).out;
+        const int TM = K::mid_chain_supported(margs(TB, 0)) ? TB : K::kMidChainMaxT;
+        // the wide instance: types 14 and int8 rows have it, Q8_0 does not, and it takes no sibling row
+        if ((TM == TB) != (l.ty != 8)) { std::printf("  type %d: wide instance %s\n", l.ty, TM == TB ? "present" : "missing"); ++bad; }
+        {
+            static const int32_t depth = 1;
+            K::MidChainArgs w = margs(TB, 0);
+            w.last_depth = &depth;
+            if (K::mid_chain_supported(w)) { std::printf("  type %d: a %d-row window took a sibling row\n", l.ty, TB); ++bad; }
+        }
         for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 24, 16}) {
             if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
             std::vector<std::vector<std::vector<uint8_t>>> got_t(TM + 1);   // each window's outputs from the chain
@@ -259,8 +269,8 @@ static int a3b_parity() {
                     check(i >= 2 ? "per-head flags" : i ? "second launch" : "first launch");
                 }
                 got_t[T] = snap(T);
-                // Compare both paths with independent linear windows for every split.
-                if (flags && T >= 3) {
+                // Compare both paths with independent linear windows for every split (a sibling rides windows of up to kMidChainMaxT rows).
+                if (flags && T >= 3 && T <= K::kMidChainMaxT) {
                     const size_t B = (N / 32) * 36;
                     std::vector<float> hx(TM * N);
                     CK(cudaMemcpy(hx.data(), x, hx.size() * sizeof(float), cudaMemcpyDeviceToHost));

@@ -18,9 +18,10 @@
 namespace basalt::kernels {
 
 constexpr int kMidChainMaxT = 8;
+constexpr int kMidChainWideT = 16;   // a wider window's, two passes of up to kMidChainMaxT over each weight tile (the 2048-wide shape)
 
 struct MidChainArgs {
-    int T = 0;                       ///< window rows, 1..kMidChainMaxT
+    int T = 0;                       ///< window rows, 1..kMidChainMaxT, or to kMidChainWideT where mid_chain_supported
     const void* xq = nullptr;        ///< the first read's q8_1 rows: row t at xq + t * (n_embd / 32) * 36
     const void* wq = nullptr;        ///< qkv projection, native blocks
     const void* wz = nullptr;        ///< z projection
