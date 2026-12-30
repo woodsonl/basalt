@@ -103,7 +103,8 @@ struct Bufs {
 // output projection when the chain has it), bit for bit on every output, T = 1..kMidChainMaxT and,
 // for the types that have the wide instance, on to kMidChainWideT, on the device's grid and on
 // smaller ones: 2 x the value heads and up take the qkv-first split (the rec CTAs stream no z tiles), fewer deal the tiles
-// round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
+// round-robin, and fewer than the value heads put several heads on a CTA; a launch leaves the rows past its window as they
+// were.  Each grid runs twice in a row (both counter
 // sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
 // record.  A token's outputs must not depend on the window width (each T-row launch against the widest one's rows), and on
 // the device's grid and on 48 the projections are checked against a double-precision CPU reference.  Random inputs; Q6_K,
@@ -260,6 +261,12 @@ static int a3b_parity(bool hash) {
                         size_t d = 0;
                         for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
                         if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes\n", l.ty, grid, T, what, outs[k].name, d); ++bad; }
+                    }
+                    const auto all = snap(TB);   // the rows past the window keep clear()'s bytes
+                    for (size_t k = 0; k < outs.size(); ++k) {
+                        size_t w = 0;
+                        for (size_t j = outs[k].per_row * T; j < all[k].size(); ++j) w += all[k][j] != 0xff;
+                        if (w) { std::printf("  type %d grid %d T=%d %s: %zu bytes of %s written past the window\n", l.ty, grid, T, what, w, outs[k].name); ++bad; }
                     }
                 };
                 // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
