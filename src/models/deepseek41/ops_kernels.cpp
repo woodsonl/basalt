@@ -599,13 +599,12 @@ uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_by
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();
-    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
     const uint64_t caches = context_bytes(card);
     core::ExpertTier::Reserve r;
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-    r.copies = caches + mod_room;
+    r.copies = caches + kModuleRoom;
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
@@ -615,9 +614,9 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
     // the room back and a text-only start plans what it always planned minus the room.
     const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
-    r.modules = mod_room;
+    r.modules = kModuleRoom;
     return r;
 }
 

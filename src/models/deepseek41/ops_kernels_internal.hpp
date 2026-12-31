@@ -39,8 +39,7 @@ namespace basalt::models::deepseek41 {
 
 namespace ops_kernels_detail {
 
-constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
-constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
+constexpr uint64_t kModuleRoom = 4ull << 27;    // kernel modules still to load when the tier opens
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
     unsigned long long ptr[8];

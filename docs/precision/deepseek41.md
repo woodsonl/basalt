@@ -9,7 +9,8 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size can change the text. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
+  tier size or another number of copies on the main card can change the text. For repeatable prompt routing across restarts, pin
+  placement and use `--reproducible`.
 - **Drafting does not change output.** With placement fixed, every row of a verify window equals plain decode's, bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
 
