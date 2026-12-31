@@ -400,6 +400,13 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     auto srow = [&](size_t i) { return (int64_t) r.row_of[i]; };
     const Err em = compare(y_mmq, srow, ref, pairi, (size_t) rows);
     print_err("MMQ vs reference:", em);
+    uint64_t hash = 14695981039346656037ull;   // FNV-1a over the output's bits, to compare two builds
+    for (const float v : y_mmq) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    std::printf("  MMQ output hash %016llx\n", (unsigned long long) hash);
     if (f16) {
         print_err("FP16 path vs reference:", compare(y_f16, srow, ref, pairi, (size_t) rows));
         print_err("MMQ vs FP16 path:", compare(y_mmq, srow, y_f16, srow, (size_t) rows));

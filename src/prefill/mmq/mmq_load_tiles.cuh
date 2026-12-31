@@ -1091,8 +1091,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int lo = (ql & 0x0F0F0F0F)        | (((qh >> (2*pr))     << 4) & 0x30303030);
         const int hi = ((ql >> 4) & 0x0F0F0F0F) | (((qh >> (4 + 2*pr)) << 4) & 0x30303030);
 
-        x_qs[i*sram_stride + h*32 + pr*8      + l4] = __vsubss4(lo, 0x20202020);
-        x_qs[i*sram_stride + h*32 + pr*8 + 16 + l4] = __vsubss4(hi, 0x20202020);
+        // Subtract 32 from each byte. A code is at most 63, so adding 96 never carries into the next byte, and flipping
+        // the top bit then subtracts 128.
+        x_qs[i*sram_stride + h*32 + pr*8      + l4] = (int) (((unsigned) lo + 0x60606060u) ^ 0x80808080u);
+        x_qs[i*sram_stride + h*32 + pr*8 + 16 + l4] = (int) (((unsigned) hi + 0x60606060u) ^ 0x80808080u);
     }
 
     constexpr int rows_per_warp = warp_size / 16;
