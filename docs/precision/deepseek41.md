@@ -92,7 +92,7 @@ noise:
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
 On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
-50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+56,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
 activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
 Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
 cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
@@ -103,6 +103,16 @@ limit passes over an expert whose copy to the main card is already under way, so
 `--reproducible` does not. Against `dsv41-bf16-base.kld` (100 chunks, 25,500 rows, two cards in peer mode, placement pinned),
 compared with the parent build, whose rule ignores the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
 +0.004093), top-1 80.33% to 80.34% (+0.02 points, -0.20 to +0.24), PPL ratio 0.99976 (0.99648 to 1.00298).
+
+### Short parts
+
+A first or last part under 1,024 tokens is read in one chunk with its 8,192-token neighbor ([guide](../models/deepseek41.md#long-prompts)).
+The longer chunk divides its experts between the cards and the CPU differently, so the rounding moves. `--reproducible` keeps the
+parts separate. On 160 WikiText-2 prompts of 8,400 tokens (303 rows each, 48,480 rows, two cards in peer mode, placement pinned),
+against the released FP4/FP8 1214 weights run in DeepSeek's own code, reading the last 208 tokens with the chunk before them moves
+top-1 from 84.342% to 84.301% (-0.041 points, 95% CI -0.192 to +0.111) and PPL by a ratio of 0.99864 (0.99688 to 1.00041). An
+earlier set of 56 other prompts, on another base build, gave top-1 -0.153 points (-0.360 to +0.059), mean KLD -0.000612 (-0.002063 to
++0.000797) and a PPL ratio of 0.99931 (0.99643 to 1.00214).
 
 ### Prompt skip
 

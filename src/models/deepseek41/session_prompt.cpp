@@ -23,6 +23,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
         const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
+        const int ride = m_.tiers().reproducible ? 0 : prefillp::ride_chunk(r.pos, plan_tokens);
         reopen_plan_ = 0;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
@@ -41,7 +42,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+            if (!prefill_ && !make_prefill_fit(plan_tokens, err, ride)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -60,10 +61,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 err.clear();
                 short_prompt_ = false;
                 lend_tiers(prefill_lend_bytes(plan_tokens));
-                if (!make_prefill_fit(plan_tokens, err)) {
+                if (!make_prefill_fit(plan_tokens, err, ride)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err, ride)) return prompt_no_room(err);
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
@@ -285,7 +286,7 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err) {
+bool Session::make_prefill_fit(int tokens, std::string& err, int ride) {
     // One session at a time holds the short-prompt workspace bound to its ops/streams. Rebind the shared
     // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
@@ -328,7 +329,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, prefillp::kMinChunk, ride);
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
@@ -341,7 +342,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::smaller_chunk(cap)) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};

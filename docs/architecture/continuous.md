@@ -204,7 +204,8 @@ A first or last part shorter than `prefill_alone_min_rows` (0 by default) is rea
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
-one-part behavior.
+one-part behavior. DeepSeek-V4.1-Flash joins a part of fewer than 1024 rows to save its pass through the experts, except with
+`--reproducible`.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports

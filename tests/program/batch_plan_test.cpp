@@ -139,7 +139,9 @@ void prompt_windows() {
         const PromptGridSlice k = plan_prompt_grid(65536, 131072 + 16384, true, false, 8192, 65536, kInf, false, 16384);
         check(k.end == 131072 && k.next_n == 16384, "a rest of the least chunk is read on its own");
         const PromptGridSlice f = plan_prompt_grid(0, 131072 + 100, true, false, 8192, 65536, kInf, false, 16384);
-        check(f.end == 65536 && f.next_n == 65536, "a read's earlier chunks stay on the grid");
+        check(f.end == 65536 && f.next_n == 65536 + 100, "a read's earlier chunks stay on the grid, and the lookahead covers a joined rest");
+        const PromptGridSlice d = plan_prompt_grid(114688, 123304, true, false, 4096, 8192, kInf, false, 1024);
+        check(d.end == 123304 && d.next_n == 0, "a rest of 424 tokens joins the last full chunk");
         const PromptGridSlice h = plan_prompt_grid(65000, 200000, true, false, 8192, 65536, kInf, false, 16384);
         check(h.end == 131072, "a read that starts just before a grid line reads past it");
         const PromptGridSlice o = plan_prompt_grid(65000, 132000, true, false, 8192, 65536, kInf, false, 16384);

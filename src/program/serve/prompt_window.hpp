@@ -195,7 +195,8 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
-        const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
+        int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
+        if (!batch_running && text_end - next_end < alone_min_rows) next_end = text_end;
         s.next_n = (int) (next_end - s.end);
     }
     return s;

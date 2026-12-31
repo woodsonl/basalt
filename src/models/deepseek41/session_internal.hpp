@@ -232,6 +232,7 @@ public:
     // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_min_rows() const override { return m_.tiers().reproducible ? 0 : prefillp::kRideRows; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -278,7 +279,7 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
+    bool make_prefill_fit(int tokens, std::string& err, int ride = 0);   // ride: prefillp::ride_chunk
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);

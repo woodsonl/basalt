@@ -298,8 +298,8 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
-            const int T = std::min(cap_, n - off);
+        for (int off = 0, T = 0; off < n; off += T) {
+            T = prefillp::next_chunk(cap_, n - off);
             err_.clear();
             const int rem = n - off - T;
             const int32_t* next_ptr = nullptr;
@@ -307,10 +307,10 @@ public:
             if (tokens) {
                 if (rem > 0) {
                     next_ptr = tokens + off + T;
-                    next_T = std::min(cap_, rem);
+                    next_T = prefillp::next_chunk(cap_, rem);
                 } else if (next_tokens && next_n > 0) {
                     next_ptr = next_tokens;
-                    next_T = std::min(cap_, next_n);
+                    next_T = prefillp::next_chunk(cap_, next_n);
                 }
             }
             core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);

@@ -23,6 +23,7 @@ constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_str
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
+constexpr int kRideRows = 1024;                    // a prompt's first or last chunk under this many tokens is read with its neighbor
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
@@ -53,7 +54,7 @@ inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens
 inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
-constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+constexpr int64_t kAheadPairs = 56000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a kHomeChunk one and its kRideRows
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -213,7 +214,7 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
     // including a single expert receiving every token. Split larger groups
     // at expert boundaries rather than halving the entire prompt chunk.
-    if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
+    if (experts == 384 && n_used == 6 && chunk >= kHomeChunk && chunk <= kHomeChunk + kRideRows) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
@@ -248,11 +249,33 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// The chunk that holds kHomeChunk tokens and the short first or last part (under kRideRows) that the grid leaves of a read of
+/// `tokens` from `pos`; 0 when it leaves none. Every chunk goes through nearly all the experts, however few its tokens.
+inline int ride_chunk(int64_t pos, int64_t tokens) {
+    if (tokens <= kHomeChunk) return 0;
+    const int64_t head = (kHomeChunk - pos % kHomeChunk) % kHomeChunk, tail = (pos + tokens) % kHomeChunk;
+    const int64_t rows = std::max(head < kRideRows ? head : 0, tail < kRideRows ? tail : 0);
+    return rows > 0 ? kHomeChunk + (int) ((rows + 255) / 256 * 256) : 0;
+}
+/// The next smaller chunk to try after `chunk`.
+inline int smaller_chunk(int chunk) { return chunk > kHomeChunk && chunk < 2 * kHomeChunk ? kHomeChunk : chunk / 2; }
+/// The tokens of the next chunk of a read with `left` to go, in workspaces for `cap`: a ride_chunk workspace reads kHomeChunk ones
+/// until the last, which takes the rest.
+inline int next_chunk(int cap, int left) {
+    return left <= cap ? left : cap > kHomeChunk && cap < 2 * kHomeChunk ? kHomeChunk : cap;
+}
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+/// `ride`: a chunk to try before kHomeChunk (ride_chunk); 0: none.
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk,
+                      int ride = 0) {
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
+        if (c == kHomeChunk && ride > c && chunk_bytes(d, ride, tokens) + margin <= free_bytes) {
+            f.chunk = ride;
+            return f;
+        }
         if (chunk_bytes(d, c, tokens) + margin <= free_bytes) {
             f.chunk = c;
             return f;

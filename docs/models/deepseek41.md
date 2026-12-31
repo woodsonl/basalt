@@ -151,6 +151,9 @@ modes it runs.
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
+- With 8,192-token chunks, a first or last part under 1,024 tokens is read in one chunk with its neighbor when the memory
+  holds it, because every chunk goes through nearly all the experts. `--reproducible` keeps the parts separate
+  ([precision](../precision/deepseek41.md#short-parts)).
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and

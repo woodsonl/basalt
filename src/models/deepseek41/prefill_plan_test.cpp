@@ -378,6 +378,25 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    {
+        // A short first or last part of a read rides with a kHomeChunk one where the memory holds it.
+        CHECK(ride_chunk(0, 123304) == kHomeChunk + 512);                 // 15 chunks and 424 tokens
+        CHECK(ride_chunk(0, 122880) == 0 && ride_chunk(0, 122880 + kRideRows) == 0 && ride_chunk(0, 8192) == 0);
+        CHECK(ride_chunk(0, 8193) == kHomeChunk + 256 && ride_chunk(0, 122880 + kRideRows - 1) == kHomeChunk + kRideRows);
+        CHECK(ride_chunk(8092, 16384) == kHomeChunk + 256 && ride_chunk(4096, 16384) == 0);
+        CHECK(smaller_chunk(kMaxChunk) == kHomeChunk && smaller_chunk(kHomeChunk + 512) == kHomeChunk && smaller_chunk(kHomeChunk) == kHomeChunk / 2);
+        const int ride = ride_chunk(0, 123304);
+        // one call with the whole prompt: 14 kHomeChunk chunks, then one with the rest
+        int chunks = 0, last = 0;
+        for (int left = 123304; left > 0; left -= last, ++chunks) last = next_chunk(ride, left);
+        CHECK(chunks == 15 && last == 8616);
+        CHECK(next_chunk(kHomeChunk, 8616) == kHomeChunk && next_chunk(kMaxChunk, 40000) == kMaxChunk && next_chunk(1024, 300) == 300);
+        const uint64_t home = chunk_bytes(d, kHomeChunk, 123304) + kMargin, wide = chunk_bytes(d, ride, 123304) + kMargin;
+        CHECK(wide > home && wide - home < (300ull << 20));               // no staged groups: only the tokens' rows
+        CHECK(plan_chunk(d, wide, kMargin, 123304, kMaxChunk, kMinChunk, ride).chunk == ride);
+        CHECK(plan_chunk(d, wide - 1, kMargin, 123304, kMaxChunk, kMinChunk, ride).chunk == kHomeChunk);
+        CHECK(plan_chunk(d, wide, kMargin, 123304).chunk == kHomeChunk);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
