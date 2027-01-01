@@ -873,6 +873,25 @@ int run_batch_plan_test() {
         check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
     }
+    {   // DraftCost: a fitted row price that noise drives to zero is measured again, two rounds at most, instead of keeping every draft
+        basalt::program::serve::DraftCost dc;
+        for (int i = 0; i < 24; ++i) dc.observe(2 + i % 11, 12.0 + 1.7 * (2 + i % 11));
+        const Joint weak(2, {0.05, 0.04, 0.03, 0.02, 0.01});
+        check(dc.ready() && dc.shares(weak, 6, 64) == Rows({1, 1}), "DraftCost: a priced row drops weak drafts");
+        for (int i = 0; i < 2000; ++i) dc.observe(11 + i % 2, i % 2 ? 30.0 : 40.0);   // wider windows that happen to be faster
+        check(std::fabs(dc.predict(12) - dc.predict(2)) < 1e-9, "DraftCost: two close widths lose the row price");
+        auto again = dc;
+        check(dc.shares(weak, 6, 64) == Rows({1, 1}) && dc.shares(weak, 6, 64) == Rows({1, 1}), "DraftCost: a lost row price is measured again");
+        check(dc.shares(weak, 6, 64) == Rows({6, 6}), "DraftCost: at most two rounds measure it again");
+        for (int i = 0; i < 2; ++i) {
+            again.shares(weak, 6, 64);
+            again.observe(2, 15.4);
+        }
+        check(again.predict(12) > again.predict(2) && again.shares(weak, 6, 64) == Rows({1, 1}), "DraftCost: two narrow windows bring the row price back");
+        basalt::program::serve::DraftCost flat;
+        for (int i = 0; i < 400; ++i) flat.observe(2 + i % 11, 30.0);
+        check(flat.shares(weak, 6, 64) == Rows({6, 6}), "DraftCost: windows that cost the same at every width keep their drafts");
+    }
     {   // DraftCost::shares lookahead bias when causal=false vs exact P=0.50 when causal=true.
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 6);
