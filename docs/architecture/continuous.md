@@ -218,6 +218,8 @@ A model whose cost a row is not smooth in a window's rows has its rounds shaped 
 its routed experts (`routed_experts`), `DraftCost` fits `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts
 across `R` rows) plus the drafter pass time and picks draft rows across slots in descending order of acceptance probability
 while expected tokens per millisecond rise, running one unsplit batch window (superseding `GroupPolicy` and `SpecPolicy`).
+When the fitted price of a row falls to zero although the windows' times spread by more than a tenth, one row a slot runs
+for that round to measure the price again, at most twice after the first fit.
 DeepSeek-V4.1-Flash, whose wide window costs its missed experts' bytes, uses this path; Flash-Next drafts every round
 (`full_draft_windows`), and a dense or resident model keeps the default. For a `measured_rounds` model without `routed_experts`,
 `GroupPolicy` cuts a round's windows into one to four near-equal groups by measured rows/ms per row-count class, and

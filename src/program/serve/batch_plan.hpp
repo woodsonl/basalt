@@ -208,6 +208,7 @@ private:
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0;
+    int flat_checks_ = 0;   // rounds of one row a slot still allowed to measure a lost row price again
     bool ok_ = false;
     uint32_t seed_ = 12345u;
 };

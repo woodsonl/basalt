@@ -402,6 +402,11 @@ std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint
             }
         }
     }
+    // the row price fell to zero, yet the windows' times spread by more than a tenth: one row a slot measures the price again
+    if (take > 0 && flat_checks_ > 0 && p_[1] == 0.0 && p_[2] == 0.0 && v_[0] * v_[0] < 0.99 * w_ * m_[0][0]) {
+        --flat_checks_;
+        return out;
+    }
     for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
     return out;
 }
@@ -439,6 +444,7 @@ void DraftCost::fit() {
     for (int i = 0; i < 3; ++i) p[i] = norm[i] > 0.0 ? x[i] / norm[i] : 0.0;
     if (!(p[0] + p[1] + p[2] * uniq(1) > 0.0)) return;
     for (int i = 0; i < 3; ++i) p_[i] = p[i];
+    if (!ok_ && (p[1] > 0.0 || p[2] > 0.0)) flat_checks_ = 2;
     ok_ = true;
 }
 
